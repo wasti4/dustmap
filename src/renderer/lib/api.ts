@@ -3,6 +3,11 @@ import type { StorageApi } from '../../shared/types';
 declare global {
   interface Window {
     storage?: StorageApi;
+    // Lite draws the caption buttons in the page. Electron supplies its own overlay.
+    dustmapWindow?: {
+      send(action: 'minimize' | 'maximize' | 'close'): void;
+      onMaximized(listener: (maximized: boolean) => void): () => void;
+    };
   }
 }
 

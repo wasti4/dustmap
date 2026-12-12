@@ -2,7 +2,8 @@
 // with a large libuv thread pool) and answers requests from the main process.
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
-import type { InsightKind, ScanRequest, ScanSummary } from '../shared/types';
+import { readQueries } from './queries';
+import type { ScanRequest, ScanSummary } from '../shared/types';
 import { runScan, volumeSpace, walkSubtree, type ScanState } from './scanner';
 import * as Q from './query';
 import os from 'node:os';
@@ -56,7 +57,7 @@ let ctl: { cancelled: boolean } | null = null;
 let seq = 0;
 let accessTracking: ScanSummary['accessTracking'] = 'unknown';
 
-execFile(
+if (process.platform === 'win32') execFile(
   'reg',
   ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem', '/v', 'NtfsDisableLastAccessUpdate'],
   { windowsHide: true, timeout: 5000 },
@@ -87,11 +88,12 @@ async function refreshNode(s: ScanState, id: number) {
   let st: fs.Stats;
   try {
     st = await fs.promises.lstat(p);
-  } catch {
-    t.remove(id);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') t.remove(id);
     return;
   }
-  const old = { s: t.aSize[id], a: t.aAlloc[id], f: t.aFiles[id], d: t.aDirs[id] };
+  // A directory may have been replaced since it was scanned. Never re-walk a junction.
+  if (st.isSymbolicLink() || st.isDirectory() !== t.isDir(id)) return;
   if (!t.isDir(id)) {
     t.size[id] = st.size;
     t.alloc[id] = st.blocks * 512 || 0;
@@ -103,8 +105,7 @@ async function refreshNode(s: ScanState, id: number) {
     await walkSubtree(t, id, p, s.baseDepth + t.depthOf(id));
     t.aggregate(id);
   }
-  const parent = t.parent[id];
-  if (parent >= 0) t.applyDelta(parent, t.aSize[id] - old.s, t.aAlloc[id] - old.a, t.aFiles[id] - old.f, t.aDirs[id] - old.d);
+  t.refreshAncestors(id);
 }
 
 const handlers: Record<string, (p: never) => unknown> = {
@@ -136,23 +137,10 @@ const handlers: Record<string, (p: never) => unknown> = {
     return true;
   },
   summary: () => sum(need()),
-  children: (p: Parameters<typeof Q.children>[1]) => Q.children(need(), p),
-  detail: (p: { id: number }) => Q.detail(need(), p.id),
-  treemap: (p: Parameters<typeof Q.treemap>[1]) => Q.treemap(need(), p),
-  topFiles: (p: Parameters<typeof Q.topFiles>[1]) => Q.topFiles(need(), p),
-  search: (p: Parameters<typeof Q.search>[1]) => Q.search(need(), p),
-  stale: (p: Parameters<typeof Q.stale>[1]) => Q.stale(need(), p),
-  fileTypes: (p: Parameters<typeof Q.fileTypes>[1]) => Q.fileTypes(need(), p),
-  insights() {
-    const s = need();
-    s.insights ??= Q.computeInsights(s);
-    return s.insights;
-  },
-  insightItems: (p: { kind: InsightKind }) => Q.insightItems(need(), p.kind),
-  paths: (p: { ids: number[] }) => p.ids.map((id) => (need().tree.alive(id) ? need().tree.path(id) : null)),
+  ...readQueries(need),
   async removed(p: { ids: number[] }) {
     const s = need();
-    for (const id of p.ids) s.tree.remove(id);
+    s.tree.removeMany(p.ids);
     s.insights = null;
     return sum(s);
   },

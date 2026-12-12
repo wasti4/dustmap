@@ -15,6 +15,7 @@ import type {
 } from '../shared/types';
 import { api, engine, initApi } from './lib/api';
 import { detectLang, translate, type Lang, type LangPref, type TKey } from './lib/i18n';
+import { freedSpace, type CleanupMode, type CleanupStatus } from './lib/cleanup';
 import { fmtBytes } from './lib/format';
 
 export type Tab = 'folders' | 'files' | 'forgotten' | 'types' | 'search';
@@ -38,6 +39,7 @@ export interface Toast {
 export type Dialog =
   | { type: 'remove'; items: NodeInfo[]; mode: 'trash' | 'permanent' }
   | { type: 'insight'; insight: Insight }
+  | { type: 'cleanupEnd'; job: CleanupStatus }
   | { type: 'settings' }
   | null;
 
@@ -70,7 +72,7 @@ export interface State {
   reducedMotion: boolean;
   toasts: Toast[];
   dialog: Dialog;
-  busy: boolean;
+  cleanup: CleanupStatus | null;
   /** Category whose bar segment just shrank (drives the particle animation). */
   dissolve: { cat: number; at: number } | null;
 }
@@ -120,7 +122,7 @@ let state: State = {
   reducedMotion: false,
   toasts: [],
   dialog: null,
-  busy: false,
+  cleanup: null,
   dissolve: null,
 };
 const listeners = new Set<() => void>();
@@ -139,7 +141,7 @@ export function useStore<T>(sel: (s: State) => T): T {
   return useSyncExternalStore(subscribe, () => sel(state));
 }
 
-export const t = (key: TKey, vars?: Record<string, string | number>) => translate(state.lang, key, vars);
+export const t = (key: TKey, vars?: Record<string, string | number>) => translate(state.lang, key, vars, state.startup?.platform === 'darwin');
 const bytes = (n: number) => fmtBytes(n, state.lang);
 
 // ------------------------------------------------------------------ theme
@@ -195,10 +197,11 @@ export async function init() {
 }
 
 export async function refreshDrives() {
-  setState({ drives: await api.drives() });
+  setState({ drives: await api.drives(true) });
 }
 
 export function startScan(root: string) {
+  if (state.cleanup) return;
   setState({
     view: 'workspace',
     scanning: true,
@@ -225,6 +228,7 @@ export function cancelScan() {
 }
 
 export function goHome() {
+  if (state.cleanup) return;
   // Release the scanned tree: the engine process is stopped and restarts on the next scan.
   void engine('reset');
   setState({ view: 'home', scanning: false, summary: null, insights: null, progress: null, focusId: -1, selectedId: null, search: '' });
@@ -232,7 +236,12 @@ export function goHome() {
 }
 
 function onEngineEvent(ev: EngineEvent) {
-  if (ev.type === 'progress') {
+  if (ev.type === 'cleanup') {
+    const job = state.cleanup;
+    if (job?.phase === 'working' && ev.data.processed > job.processed) {
+      setState({ cleanup: { ...job, processed: ev.data.processed, updated: Date.now() } });
+    }
+  } else if (ev.type === 'progress') {
     if (state.scanning) setState({ progress: ev.data });
   } else if (ev.type === 'done') {
     setState((s) => ({ scanning: false, summary: ev.data, focusId: ev.data.rootId, selectedId: null, version: s.version + 1, progress: null }));
@@ -258,10 +267,8 @@ export async function loadInsights() {
 }
 
 /** Applies a new summary after the tree changed and reports the space freed. */
-function applySummary(next: ScanSummary) {
+function applySummary(next: ScanSummary, freedBytes: number) {
   const prev = state.summary;
-  const before = prev ? prev.alloc : next.alloc;
-  const freedBytes = Math.max(0, before - next.alloc);
   let shrunk: number | null = null;
   if (prev) {
     let best = 0;
@@ -276,7 +283,7 @@ function applySummary(next: ScanSummary) {
   setState((s) => ({
     summary: next,
     version: s.version + 1,
-    freed: freedBytes > 0 ? { bytes: freedBytes + (s.freed && Date.now() - s.freed.at < 15000 ? s.freed.bytes : 0), at: Date.now() } : s.freed,
+    freed: freedBytes > 0 ? { bytes: freedBytes, at: Date.now() } : null,
     dissolve: shrunk !== null ? { cat: shrunk, at: Date.now() } : s.dissolve,
     selectedId: s.selectedId,
   }));
@@ -284,16 +291,21 @@ function applySummary(next: ScanSummary) {
   if (freedBytes > 0) toast(t('toast.freed', { size: bytes(freedBytes) }), 'success');
 }
 
-async function afterOp(res: OpResult, items: { id: number; path: string }[], refreshAll = false) {
+async function afterOp(res: OpResult, items: { id: number; path: string }[], mode: CleanupMode, freeBefore: number | null) {
   const ok = new Set(res.ok);
+  const refreshAll = mode === 'contents' || mode === 'emptyTrash';
   const removedIds = refreshAll ? [] : items.filter((i) => ok.has(i.path)).map((i) => i.id);
-  const refreshIds = refreshAll ? items.map((i) => i.id) : items.filter((i) => !ok.has(i.path)).map((i) => i.id);
+  const refreshIds = items.filter((i) => refreshAll || !ok.has(i.path)).map((i) => i.id);
   let summary: ScanSummary | null = null;
   if (removedIds.length) summary = await engine<ScanSummary>('removed', { ids: removedIds });
   if (refreshIds.length) summary = await engine<ScanSummary>('refresh', { ids: refreshIds });
-  if (summary) applySummary(summary);
-  const skipped = res.failed.length;
-  if (skipped) toast(t('toast.skipped', { count: skipped }), 'info');
+  if (summary) {
+    const after = freeBefore == null ? null : await api.space(summary.root);
+    const freed = freedSpace(mode, freeBefore, after?.total ? after.free : null, (state.summary?.alloc ?? 0) - summary.alloc);
+    applySummary(summary, freed);
+    if (freed === 0 && ok.size) toast(t(mode === 'trash' ? 'toast.moved' : 'toast.cleaned'), 'success');
+  }
+  if (res.failed.length) toast(t('toast.skipped', { count: res.failed.length }), 'info');
 }
 
 export async function pathsFor(items: NodeInfo[]): Promise<{ id: number; path: string }[]> {
@@ -303,42 +315,56 @@ export async function pathsFor(items: NodeInfo[]): Promise<{ id: number; path: s
   return items.map((i) => ({ id: i.id, path: i.path ?? map.get(i.id) ?? '' })).filter((i) => i.path);
 }
 
-export async function removeItems(items: NodeInfo[], mode: 'trash' | 'permanent') {
-  setState({ busy: true });
+export async function removeItems(items: NodeInfo[], mode: CleanupMode) {
+  if (state.cleanup || !state.summary || !items.length) return;
+  const root = state.summary.root;
+  // Shell operations finish one selected path at a time. Direct cleanup also reports descendants.
+  const total = mode === 'emptyTrash' ? 0 : mode === 'trash' ? items.length
+    : items.reduce((sum, n) => sum + (n.dir ? n.files + n.dirs : 0) + (mode === 'contents' ? 0 : 1), 0);
+  const started = Date.now();
+  setState({ cleanup: { mode, phase: 'working', total, processed: 0, started, updated: started }, freed: null });
+  let outcome: NonNullable<CleanupStatus['result']>['kind'] = 'error';
+  let skipped = 0;
+  let rescan = false;
   try {
     const list = await pathsFor(items);
+    if (!list.length) throw new Error('missing-paths');
     const paths = list.map((i) => i.path);
-    const res = mode === 'trash' ? await api.trash(paths) : await api.remove(paths, 'permanent');
-    await afterOp(res, list);
+    const before = mode === 'trash' ? null : await api.space(root);
+    const res = mode === 'emptyTrash' ? await api.emptyRecycleBin(root)
+      : mode === 'trash' ? await api.trash(paths) : await api.remove(paths, mode);
+    skipped = res.failed.length + items.length - list.length;
+    setState((s) => ({ cleanup: s.cleanup && { ...s.cleanup, phase: 'refresh' } }));
+    if (state.startup?.platform === 'darwin') {
+      // Other hard links can inherit blocks, and APFS snapshots may keep space allocated.
+      rescan = !!(res.ok.length || res.failed.length);
+      if (res.ok.length) toast(t(mode === 'trash' ? 'toast.moved' : 'toast.cleaned'), 'success');
+      if (skipped) toast(t('toast.skipped', { count: skipped }), 'info');
+    } else {
+      await afterOp(res, list, mode, before?.total ? before.free : null);
+    }
+    // A folder can contain both removed and locked entries.
+    outcome = !skipped ? 'success' : res.ok.length || (mode === 'contents' && state.freed) ? 'partial' : 'error';
+  } catch {
+    toast(t('toast.cleanupFailed'), 'error');
   } finally {
-    setState({ busy: false, dialog: null });
+    // Release the operation immediately. The last frame is a dismissible receipt.
+    const result = { kind: outcome, finished: Date.now(), skipped };
+    setState((s) => ({
+      cleanup: null,
+      dialog: s.cleanup ? { type: 'cleanupEnd', job: { ...s.cleanup, result } } : null,
+    }));
+    if (rescan) startScan(root);
   }
 }
 
 export async function runInsight(ins: Insight, items: NodeInfo[], mode: DeleteMode) {
-  const root = state.summary?.root ?? 'C:\\';
   if (ins.action === 'diskCleanup') {
-    await api.diskCleanup(root);
+    if (state.summary) await api.diskCleanup(state.summary.root);
     setState({ dialog: null });
     return;
   }
-  setState({ busy: true });
-  try {
-    const list = await pathsFor(items);
-    if (ins.action === 'emptyTrash') {
-      const res = await api.emptyRecycleBin(root);
-      await afterOp(res, list, true);
-    } else if (mode === 'contents') {
-      const res = await api.remove(list.map((i) => i.path), 'contents');
-      await afterOp(res, list, true);
-    } else if (mode === 'trash') {
-      await afterOp(await api.trash(list.map((i) => i.path)), list);
-    } else {
-      await afterOp(await api.remove(list.map((i) => i.path), 'permanent'), list);
-    }
-  } finally {
-    setState({ busy: false, dialog: null });
-  }
+  await removeItems(items, ins.action === 'emptyTrash' ? 'emptyTrash' : mode);
 }
 
 export function openInsight(ins: Insight) {

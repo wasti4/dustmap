@@ -1,7 +1,8 @@
 // Compact, mutable file tree stored as a struct of typed arrays.
 // Millions of nodes fit in a few hundred MB, and every query walks plain
 // integer links (first child / next sibling) instead of JS objects.
-import { NF } from '../shared/types';
+import { Cat, NF } from '../shared/types';
+import { ctxCat } from './classify';
 
 export const F_USED = NF.USED;
 export const F_DIR = NF.DIR;
@@ -15,6 +16,8 @@ export class Tree {
   cap = 0;
   n = 0;
   root = -1;
+  /** Browsing results expire on structural edits and refreshed metadata. */
+  revision = 0;
 
   parent = new Int32Array(0);
   first = new Int32Array(0);
@@ -37,7 +40,7 @@ export class Tree {
   aLast = new Uint32Array(0);
   names: string[] = [];
 
-  constructor(capacity = 1 << 16) {
+  constructor(capacity = 1 << 16, private readonly separator = '\\') {
     this.resize(capacity);
   }
 
@@ -75,6 +78,7 @@ export class Tree {
 
   /** Appends a node and links it as the first child of `parent`. */
   add(parent: number, name: string, flags: number): number {
+    this.revision++;
     if (this.n >= this.cap) this.resize(Math.max(1024, this.cap * 2));
     const id = this.n++;
     this.parent[id] = parent;
@@ -92,6 +96,7 @@ export class Tree {
 
   /** Links an already-populated slot (used by the MFT reader). */
   link(id: number, parent: number) {
+    this.revision++;
     this.parent[id] = parent;
     this.next[id] = this.first[parent];
     this.first[parent] = id;
@@ -114,7 +119,7 @@ export class Tree {
     parts.reverse();
     let out = parts[0] ?? '';
     for (let i = 1; i < parts.length; i++) {
-      out += out.endsWith('\\') || out.endsWith('/') ? parts[i] : '\\' + parts[i];
+      out += (out.endsWith(this.separator) ? '' : this.separator) + parts[i];
     }
     return out;
   }
@@ -133,92 +138,112 @@ export class Tree {
 
   /** Post-order aggregation of sizes, counts, last-used time and dominant category. */
   aggregate(from = this.root) {
-    const { first, next, flags, aSize, aAlloc, aFiles, aDirs, aLast, size, alloc, cat } = this;
-    const order = new Int32Array(Math.max(16, this.n));
-    let k = 0;
-    const stack: number[] = [from];
-    while (stack.length) {
-      const id = stack.pop()!;
-      order[k++] = id;
-      for (let c = first[id]; c !== -1; c = next[c]) stack.push(c);
-    }
-    for (let i = k - 1; i >= 0; i--) {
-      const id = order[i];
-      if (flags[id] & F_DIR) {
-        let s = size[id];
-        let a = alloc[id];
-        let f = 0;
-        let d = 0;
-        let last = 0;
-        let best = -1;
-        let bestV = -1;
-        for (let c = first[id]; c !== -1; c = next[c]) {
-          s += aSize[c];
-          a += aAlloc[c];
-          f += aFiles[c];
-          d += aDirs[c] + (flags[c] & F_DIR ? 1 : 0);
-          if (aLast[c] > last) last = aLast[c];
-          if (aAlloc[c] > bestV) {
-            bestV = aAlloc[c];
-            best = c;
-          }
+    if (!this.alive(from)) return;
+    this.revision++;
+    const { first, next, parent, flags, aSize, aAlloc, aFiles, aDirs, aLast, size, alloc } = this;
+    // Parent links let us walk back up without a scan-sized scratch array.
+    let id = from;
+    for (;;) {
+      while (first[id] !== -1) id = first[id];
+      for (;;) {
+        if (flags[id] & F_DIR) {
+          this.aggregateDir(id);
+        } else {
+          aSize[id] = size[id];
+          aAlloc[id] = alloc[id];
+          aFiles[id] = flags[id] & F_LINK ? 0 : 1;
+          aDirs[id] = 0;
+          aLast[id] = Math.max(this.atime[id], this.mtime[id], this.ctime[id]);
         }
-        if (last === 0) last = Math.max(this.mtime[id], this.ctime[id]);
-        aSize[id] = s;
-        aAlloc[id] = a;
-        aFiles[id] = f;
-        aDirs[id] = d;
-        aLast[id] = last;
-        if (best >= 0 && bestV > 0) cat[id] = cat[best];
-      } else {
-        aSize[id] = size[id];
-        aAlloc[id] = alloc[id];
-        aFiles[id] = flags[id] & F_LINK ? 0 : 1;
-        aDirs[id] = 0;
-        const t = this.atime[id] > this.mtime[id] ? this.atime[id] : this.mtime[id];
-        aLast[id] = t > this.ctime[id] ? t : this.ctime[id];
+        if (id === from) return;
+        if (next[id] !== -1) break;
+        id = parent[id];
       }
+      id = next[id];
     }
   }
 
-  /** Unlinks a node from its parent and subtracts its aggregates from all ancestors. */
-  remove(id: number) {
-    if (!this.alive(id) || id === this.root) return;
-    const p = this.parent[id];
-    let prev = -1;
-    let c = this.first[p];
-    while (c !== -1 && c !== id) {
-      prev = c;
-      c = this.next[c];
+  private aggregateDir(id: number) {
+    const { first, next, flags, aSize, aAlloc, aFiles, aDirs, aLast, cat } = this;
+    let s = this.size[id];
+    let a = this.alloc[id];
+    let f = 0;
+    let d = 0;
+    let last = 0;
+    let best = -1;
+    for (let c = first[id]; c !== -1; c = next[c]) {
+      s += aSize[c];
+      a += aAlloc[c];
+      f += aFiles[c];
+      d += aDirs[c] + (flags[c] & F_DIR ? 1 : 0);
+      if (aLast[c] > last) last = aLast[c];
+      if (best < 0 || aAlloc[c] > aAlloc[best]) best = c;
     }
-    if (c !== id) return;
-    if (prev === -1) this.first[p] = this.next[id];
-    else this.next[prev] = this.next[id];
-    this.markDeleted(id);
-    this.applyDelta(p, -this.aSize[id], -this.aAlloc[id], -this.aFiles[id], -(this.aDirs[id] + (this.isDir(id) ? 1 : 0)));
+    aSize[id] = s;
+    aAlloc[id] = a;
+    aFiles[id] = f;
+    aDirs[id] = d;
+    aLast[id] = last || Math.max(this.mtime[id], this.ctime[id]);
+    const fallback = ctxCat(this.ctx[id]);
+    cat[id] = best >= 0 && aAlloc[best] > 0 ? cat[best] : fallback >= 0 ? fallback : Cat.other;
+  }
+
+  /** Refreshes the parent folders of a rescanned node. */
+  refreshAncestors(id: number) {
+    this.revision++;
+    for (let p = this.parent[id]; p >= 0; p = this.parent[p]) this.aggregateDir(p);
+  }
+
+  remove(id: number) {
+    this.removeMany([id]);
+  }
+
+  /** Unlink and re-aggregate each affected directory just once per cleanup. */
+  removeMany(ids: readonly number[]) {
+    const { parent, first, next, flags } = this;
+    const changed = new Set<number>();
+    for (const id of ids) {
+      if (!this.alive(id) || id === this.root || parent[id] < 0) continue;
+      this.markDeleted(id);
+      for (let p = parent[id]; p >= 0 && !changed.has(p); p = parent[p]) changed.add(p);
+    }
+    if (!changed.has(this.root)) return;
+
+    // Walk only affected branches. A selected ancestor subsumes any selected descendants.
+    const dirs = [this.root];
+    for (let i = 0; i < dirs.length; i++) {
+      const p = dirs[i];
+      let prev = -1;
+      for (let c = first[p]; c !== -1; c = next[c]) {
+        if (flags[c] & F_DEL) {
+          if (prev === -1) first[p] = next[c];
+          else next[prev] = next[c];
+        } else {
+          prev = c;
+          if (flags[c] & F_DIR && changed.has(c)) dirs.push(c);
+        }
+      }
+    }
+    for (let i = dirs.length - 1; i >= 0; i--) this.aggregateDir(dirs[i]);
   }
 
   /** Marks a whole subtree as deleted. */
   markDeleted(id: number) {
-    const stack = [id];
-    while (stack.length) {
-      const x = stack.pop()!;
-      this.flags[x] |= F_DEL;
-      for (let c = this.first[x]; c !== -1; c = this.next[c]) stack.push(c);
-    }
-  }
-
-  /** Adds deltas to `from` and every ancestor, then refreshes their last-used times. */
-  applyDelta(from: number, dSize: number, dAlloc: number, dFiles: number, dDirs: number) {
-    for (let q = from; q >= 0; q = this.parent[q]) {
-      this.aSize[q] = Math.max(0, this.aSize[q] + dSize);
-      this.aAlloc[q] = Math.max(0, this.aAlloc[q] + dAlloc);
-      this.aFiles[q] = Math.max(0, this.aFiles[q] + dFiles);
-      this.aDirs[q] = Math.max(0, this.aDirs[q] + dDirs);
-      let last = 0;
-      for (let c = this.first[q]; c !== -1; c = this.next[c]) if (this.aLast[c] > last) last = this.aLast[c];
-      this.aLast[q] = last;
-      if (q === this.root) break;
+    if (!this.alive(id)) return;
+    this.revision++;
+    const { flags, first, next, parent } = this;
+    let c = id;
+    for (;;) {
+      if (!(flags[c] & F_DEL)) {
+        flags[c] |= F_DEL;
+        if (first[c] !== -1) {
+          c = first[c];
+          continue;
+        }
+      }
+      while (c !== id && next[c] === -1) c = parent[c];
+      if (c === id) return;
+      c = next[c];
     }
   }
 }

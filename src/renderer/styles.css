@@ -415,6 +415,40 @@ kbd {
   border-bottom: 1px solid var(--line);
   user-select: none;
 }
+.window-controls {
+  -webkit-app-region: no-drag;
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  height: 47px;
+  padding-right: 6px;
+}
+.window-controls button {
+  display: grid;
+  place-items: center;
+  width: 43px;
+  height: 35px;
+  color: var(--text-2);
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  transition: background-color .12s, color .12s;
+}
+.window-controls button:hover {
+  color: var(--text);
+  background: var(--raise);
+}
+.window-controls .close:hover {
+  color: white;
+  background: #c42b35;
+}
+.window-controls button:active { opacity: .75; }
+.titlebar.mac {
+  padding: 0 16px 0 88px;
+}
 .titlebar button,
 .titlebar input,
 .titlebar label {
@@ -526,6 +560,11 @@ kbd {
   width: min(1060px, 100%);
   margin: 0 auto;
   animation: pop 0.35s ease-out;
+}
+.home-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 .home-head {
   display: flex;
@@ -1498,6 +1537,96 @@ button.th:hover,
 .mode-note {
   margin-right: auto;
 }
+.modal-backdrop:has(.cleanup-card) {
+  background: color-mix(in srgb, var(--bg) 91%, transparent);
+}
+body:has(.cleanup-card) .toasts { display: none; }
+.modal:has(.cleanup-card) {
+  border: none;
+  background: transparent;
+  box-shadow: none;
+}
+.modal:has(.cleanup-card) .modal-title {
+  position: absolute;
+  clip-path: inset(50%);
+  padding: 0;
+}
+.modal-body:has(.cleanup-card) {
+  padding: 0;
+  overflow: visible;
+}
+.cleanup-card {
+  --accent: var(--focus);
+  padding: 15px 16px 16px;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: var(--card);
+  box-shadow: var(--shadow-pop);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  transition: border-color .25s;
+}
+.cleanup-card[data-state='success'] { --accent: var(--ok); }
+.cleanup-card[data-state='partial'] { --accent: var(--warn-text); }
+.cleanup-card[data-state='error'] { --accent: var(--danger); }
+.cleanup-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  line-height: 1.25;
+  font-size: 16px;
+  font-weight: 550;
+  margin: 0 2px 13px;
+}
+.cleanup-time {
+  margin-left: auto;
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--text-2);
+  text-align: right;
+}
+.cleanup-card:is([data-state='error'], [data-state='partial']) .cleanup-time { color: inherit; }
+.cleanup-heading button {
+  display: grid;
+  padding: 4px;
+  margin: -4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+}
+.cleanup-heading button:hover { background: var(--hover); }
+.cleanup-track {
+  position: relative;
+  padding: 4px;
+  border-radius: 11px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  overflow: hidden;
+}
+.cleanup-card[data-state='success'] .cleanup-track::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 36%, color-mix(in srgb, var(--accent) 20%, transparent), transparent 64%);
+  animation: cleanup-shine 600ms ease-out both;
+}
+@keyframes cleanup-shine {
+  from { transform: translateX(-70%); }
+  to { transform: translateX(70%); }
+}
+.cleanup-track canvas {
+  display: block;
+  width: 100%;
+  height: 56px;
+  border-radius: 7px;
+}
+[data-motion='reduced'] .cleanup-track::after { display: none; }
+[data-motion='reduced'] .cleanup-card,
+[data-motion='reduced'] .modal:has(.cleanup-card) {
+  transition: none !important;
+  animation: none !important;
+}
+
 .dlg-lead {
   display: flex;
   gap: 8px;
