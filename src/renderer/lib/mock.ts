@@ -170,37 +170,54 @@ export function createMockApi(): StorageApi {
     search: (p: Parameters<typeof Q.search>[1]) => Q.search(need(), p),
     stale: (p: Parameters<typeof Q.stale>[1]) => Q.stale(need(), p),
     fileTypes: (p: Parameters<typeof Q.fileTypes>[1]) => Q.fileTypes(need(), p),
-    insights: () => (need().insights ??= Q.computeInsights(need())),
+    insights: () => (need().insights ??= Q.computeInsights(need(), {
+      LOCALAPPDATA: need().root + 'Users\\Alex\\AppData\\Local',
+      APPDATA: need().root + 'Users\\Alex\\AppData\\Roaming',
+      SystemRoot: need().root + 'Windows',
+    })),
     insightItems: (p: { kind: InsightKind }) => Q.insightItems(need(), p.kind),
     paths: (p: { ids: number[] }) => p.ids.map((id) => need().tree.path(id)),
     removed(p: { ids: number[] }) {
       const s = need();
-      for (const id of p.ids) {
-        free += s.tree.aAlloc[id];
-        s.tree.remove(id);
-      }
+      const before = s.tree.aAlloc[s.rootId];
+      s.tree.removeMany(p.ids);
+      if (!toTrash) free += before - s.tree.aAlloc[s.rootId];
       s.insights = null;
       return summary();
     },
     refresh(p: { ids: number[] }) {
       const s = need();
-      for (const id of p.ids) {
-        if (!s.tree.alive(id)) continue;
-        for (const c of s.tree.childIds(id)) {
-          free += s.tree.aAlloc[c];
-          s.tree.remove(c);
-        }
-      }
+      const before = s.tree.aAlloc[s.rootId];
+      s.tree.removeMany(p.ids.flatMap((id) => s.tree.alive(id) ? s.tree.childIds(id) : []));
+      free += before - s.tree.aAlloc[s.rootId];
       s.insights = null;
       return summary();
     },
   };
 
   const delay = <T>(v: T, ms = 30) => new Promise<T>((r) => setTimeout(() => r(v), ms));
-  const findIds = (paths: string[]) => paths.map((p) => p);
+  // Only demo data. Pace the operation so the progress display can be exercised without touching a disk.
+  let toTrash = false;
+  const simulate = async (paths: string[], mode: 'trash' | 'contents' | 'permanent') => {
+    toTrash = mode === 'trash';
+    const tree = need().tree;
+    const targets = new Set(paths);
+    let total = 0;
+    for (let id = 0; id < tree.n; id++) {
+      if (!tree.alive(id) || !targets.has(tree.path(id))) continue;
+      const children = tree.isDir(id) ? tree.aFiles[id] + tree.aDirs[id] : 0;
+      total += toTrash ? 1 : children + (mode === 'contents' ? 0 : 1);
+    }
+    const ticks = Math.min(30, total);
+    for (let i = 1; i <= ticks; i++) {
+      await delay(undefined, 120);
+      emit({ type: 'cleanup', data: { processed: Math.floor(total * i / ticks) } });
+    }
+    return { ok: paths, failed: [] };
+  };
 
   return {
-    startup: () => delay({ elevated: false, systemDrive: 'C:', home: 'C:\\Users\\Alex', version: '0.1.0 (demo)', autoScan: new URLSearchParams(location.search).get('scan') ?? undefined }),
+    startup: () => delay({ platform: 'win32', elevated: false, systemDrive: 'C:', home: 'C:\\Users\\Alex', version: '0.1.0 (demo)', autoScan: new URLSearchParams(location.search).get('scan') ?? undefined }),
     drives: () =>
       delay([
         { root: 'C:\\', letter: 'C', label: 'Windows', fs: 'NTFS', total, free: 154 * GB, kind: 'fixed', system: true },
@@ -224,10 +241,11 @@ export function createMockApi(): StorageApi {
     openPath: () => delay(''),
     reveal: () => delay(undefined),
     copyText: (t) => navigator.clipboard?.writeText(t).catch(() => undefined) ?? delay(undefined),
-    trash: (paths) => delay({ ok: findIds(paths), failed: [] }, 400),
-    remove: (paths) => delay({ ok: findIds(paths), failed: [] }, 600),
-    emptyRecycleBin: (root) => delay({ ok: [root], failed: [] }, 500),
+    trash: (paths) => simulate(paths, 'trash'),
+    remove: (paths, mode) => simulate(paths, mode),
+    emptyRecycleBin: (root) => delay({ ok: [root], failed: [] }, 2000),
     diskCleanup: () => delay(undefined),
+    openDiskAccessSettings: () => delay(undefined),
     space: () => delay({ total, free }),
     setChrome: () => delay(undefined),
   };

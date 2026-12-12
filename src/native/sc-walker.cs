@@ -21,43 +21,8 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
-static class Program
+internal static class ScWalkerCli
 {
-    [StructLayout(LayoutKind.Sequential)]
-    struct IO_STATUS_BLOCK
-    {
-        public IntPtr Status;
-        public IntPtr Information;
-    }
-
-    [DllImport("ntdll.dll")]
-    static extern int NtQueryDirectoryFile(SafeFileHandle FileHandle, IntPtr Event, IntPtr ApcRoutine, IntPtr ApcContext,
-        out IO_STATUS_BLOCK IoStatusBlock, IntPtr FileInformation, uint Length, int FileInformationClass,
-        [MarshalAs(UnmanagedType.U1)] bool ReturnSingleEntry, IntPtr FileName, [MarshalAs(UnmanagedType.U1)] bool RestartScan);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
-
-    const uint FILE_LIST_DIRECTORY = 0x1;
-    const uint SHARE_ALL = 0x7;
-    const uint OPEN_EXISTING = 3;
-    const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
-    const int FileFullDirectoryInformation = 2;
-    const int BUF = 128 * 1024;
-
-    sealed class Work
-    {
-        public string Path;
-        public uint Id;
-    }
-
-    static readonly Stack<Work> stack = new Stack<Work>();
-    static readonly object qlock = new object();
-    static readonly object olock = new object();
-    static int pending;
-    static int nextId = 1;
-    static Stream output;
-
     static int Main(string[] args)
     {
         if (args.Length < 1) { Console.Error.WriteLine("usage: sc-walker <dir> [threads] | sc-walker --drives"); return 2; }
@@ -66,24 +31,14 @@ static class Program
         if (args.Length > 1) int.TryParse(args[1], out threads);
         if (threads < 1) threads = 1;
 
-        output = new BufferedStream(Console.OpenStandardOutput(), 1 << 20);
-        Work root = new Work();
-        root.Path = args[0];
-        root.Id = 0;
-        stack.Push(root);
-        pending = 1;
-
-        Thread[] pool = new Thread[threads];
-        for (int i = 0; i < threads; i++)
+        using (var output = new BufferedStream(Console.OpenStandardOutput(), 1 << 20))
         {
-            pool[i] = new Thread(Worker, 256 * 1024);
-            pool[i].IsBackground = true;
-            pool[i].Start();
+            new NativeDirectoryWalker((header, data, count) =>
+            {
+                output.Write(header, 0, 12);
+                if (count > 0) output.Write(data, 0, count);
+            }, () => false).Run(args[0], threads);
         }
-        foreach (Thread t in pool) t.Join();
-
-        WriteHeader(0xFFFFFFFF, 0, 0, null, 0);
-        output.Flush();
         return 0;
     }
 
@@ -121,6 +76,78 @@ static class Program
         }
         return sb.Append('"').ToString();
     }
+}
+
+internal sealed class NativeDirectoryWalker
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_STATUS_BLOCK
+    {
+        public IntPtr Status;
+        public IntPtr Information;
+    }
+
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryDirectoryFile(SafeFileHandle FileHandle, IntPtr Event, IntPtr ApcRoutine, IntPtr ApcContext,
+        out IO_STATUS_BLOCK IoStatusBlock, IntPtr FileInformation, uint Length, int FileInformationClass,
+        [MarshalAs(UnmanagedType.U1)] bool ReturnSingleEntry, IntPtr FileName, [MarshalAs(UnmanagedType.U1)] bool RestartScan);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+
+    const uint FILE_LIST_DIRECTORY = 0x1;
+    const uint SHARE_ALL = 0x7;
+    const uint OPEN_EXISTING = 3;
+    const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    const int FileFullDirectoryInformation = 2;
+    const int BUF = 128 * 1024;
+
+    sealed class Work
+    {
+        public string Path;
+        public uint Id;
+    }
+
+    readonly Stack<Work> stack = new Stack<Work>();
+    readonly object qlock = new object();
+    readonly object olock = new object();
+    readonly Action<byte[], byte[], int> output;
+    readonly Func<bool> cancelled;
+    int pending;
+    int nextId = 1;
+    volatile Exception failure;
+
+    internal NativeDirectoryWalker(Action<byte[], byte[], int> output, Func<bool> cancelled)
+    {
+        this.output = output;
+        this.cancelled = cancelled;
+    }
+
+    internal void Run(string path, int threads)
+    {
+        Work root = new Work();
+        root.Path = path;
+        root.Id = 0;
+        stack.Push(root);
+        pending = 1;
+
+        Thread[] pool = new Thread[threads];
+        int started = 0;
+        try
+        {
+            for (; started < threads; started++)
+            {
+                pool[started] = new Thread(Worker, 256 * 1024);
+                pool[started].IsBackground = true;
+                pool[started].Start();
+            }
+        }
+        catch (Exception e) { Fail(e); }
+        for (int i = 0; i < started; i++) pool[i].Join();
+
+        if (failure != null) throw failure;
+        if (!cancelled()) WriteHeader(0xFFFFFFFF, 0, 0, null, 0);
+    }
 
     static string LongPath(string p)
     {
@@ -129,42 +156,54 @@ static class Program
         return @"\\?\" + p;
     }
 
-    static void Worker()
+    void Worker()
     {
-        IntPtr buf = Marshal.AllocHGlobal(BUF);
-        byte[] managed = new byte[BUF];
-        List<string> subNames = new List<string>();
-        List<bool> subRecurse = new List<bool>();
+        IntPtr buf = IntPtr.Zero;
         try
         {
+            buf = Marshal.AllocHGlobal(BUF);
+            byte[] managed = new byte[BUF];
+            List<string> subNames = new List<string>();
+            List<bool> subRecurse = new List<bool>();
             while (true)
             {
                 Work w;
                 lock (qlock)
                 {
-                    while (stack.Count == 0)
+                    while (stack.Count == 0 && pending > 0 && !Stopped())
                     {
-                        if (pending == 0) { Monitor.PulseAll(qlock); return; }
                         Monitor.Wait(qlock);
                     }
+                    if (pending == 0 || Stopped()) return;
                     w = stack.Pop();
                 }
-                try { ReadDir(w, buf, managed, subNames, subRecurse); }
-                catch (Exception) { }
+                ReadDir(w, buf, managed, subNames, subRecurse);
                 lock (qlock)
                 {
                     pending--;
-                    if (pending == 0 || stack.Count > 0) Monitor.PulseAll(qlock);
+                    if (pending == 0 || stack.Count > 0 || Stopped()) Monitor.PulseAll(qlock);
                 }
             }
         }
+        catch (Exception e) { Fail(e); }
         finally
         {
             Marshal.FreeHGlobal(buf);
         }
     }
 
-    static void ReadDir(Work w, IntPtr buf, byte[] managed, List<string> subNames, List<bool> subRecurse)
+    void Fail(Exception error)
+    {
+        lock (qlock)
+        {
+            if (failure == null) failure = error;
+            Monitor.PulseAll(qlock);
+        }
+    }
+
+    bool Stopped() { return failure != null || cancelled(); }
+
+    void ReadDir(Work w, IntPtr buf, byte[] managed, List<string> subNames, List<bool> subRecurse)
     {
         string dirPath = w.Path;
         using (SafeFileHandle h = CreateFileW(LongPath(dirPath), FILE_LIST_DIRECTORY, SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero))
@@ -176,7 +215,7 @@ static class Program
             }
             bool restart = true;
             List<Work> newWork = new List<Work>();
-            while (true)
+            while (!Stopped())
             {
                 IO_STATUS_BLOCK iosb;
                 int status = NtQueryDirectoryFile(h, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out iosb, buf, BUF,
@@ -241,17 +280,17 @@ static class Program
         }
     }
 
-    static readonly byte[] header = new byte[12];
+    readonly byte[] header = new byte[12];
 
-    static void WriteHeader(uint id, uint first, uint len, byte[] data, int dataLen)
+    void WriteHeader(uint id, uint first, uint len, byte[] data, int dataLen)
     {
         lock (olock)
         {
+            if (Stopped()) return;
             header[0] = (byte)id; header[1] = (byte)(id >> 8); header[2] = (byte)(id >> 16); header[3] = (byte)(id >> 24);
             header[4] = (byte)first; header[5] = (byte)(first >> 8); header[6] = (byte)(first >> 16); header[7] = (byte)(first >> 24);
             header[8] = (byte)len; header[9] = (byte)(len >> 8); header[10] = (byte)(len >> 16); header[11] = (byte)(len >> 24);
-            output.Write(header, 0, 12);
-            if (data != null && dataLen > 0) output.Write(data, 0, dataLen);
+            output(header, data, dataLen);
         }
     }
 }

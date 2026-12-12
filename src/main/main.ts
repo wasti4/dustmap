@@ -5,8 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
-import type { DriveInfo, OpResult, StartupInfo } from '../shared/types';
+import { cleanupPaths } from './cleanup';
+import type { DeleteMode, DriveInfo, OpResult, StartupInfo } from '../shared/types';
 import { REDACT_USER } from '../shared/redact';
+import { isMac, macDrives, macScanScope, volumeSpace } from '../platform/macos';
+import { emptyMacTrash, macMutationTarget, removeMacPath } from '../platform/mac-cleanup';
 
 const argv = process.argv.slice(1);
 const argValue = (name: string) => argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -24,7 +27,7 @@ if (recordDir) {
 }
 let win: BrowserWindow | null = null;
 
-app.setAppUserModelId('io.github.dustmap');
+if (process.platform === 'win32') app.setAppUserModelId('io.github.dustmap');
 // The UI is plain 2D (DOM + canvas). Skipping GPU acceleration saves ~300 MB of
 // committed memory and a busy GPU process, at no visible cost.
 app.disableHardwareAcceleration();
@@ -82,9 +85,10 @@ const engine = new Engine();
 
 // ------------------------------------------------------------------ helpers
 
-const systemDrive = (process.env.SystemDrive || 'C:').toUpperCase();
+const systemDrive = isMac ? '/' : (process.env.SystemDrive || 'C:').toUpperCase();
 
 function isElevated(): boolean {
+  if (isMac) return false;
   try {
     fs.closeSync(fs.openSync('\\\\.\\' + systemDrive, 'r'));
     return true;
@@ -179,94 +183,8 @@ async function listDrives(): Promise<DriveInfo[]> {
   return out;
 }
 
-/** Paths that must never be deleted from inside the app, whatever the UI says. */
-function protectedReason(p: string): string | null {
-  const n = path.resolve(p).replace(/[\\/]+$/, '').toLowerCase();
-  if (/^[a-z]:$/.test(n) || n.startsWith('\\\\?\\') || n.length < 4) return 'drive-root';
-  const home = os.homedir().toLowerCase();
-  const sysRoot = (process.env.SystemRoot || `${systemDrive}\\Windows`).toLowerCase();
-  const sd = systemDrive.toLowerCase();
-  const exact = new Set(
-    [
-      sysRoot,
-      `${sd}\\program files`,
-      `${sd}\\program files (x86)`,
-      `${sd}\\programdata`,
-      `${sd}\\users`,
-      `${sd}\\$recycle.bin`,
-      `${sd}\\system volume information`,
-      `${sd}\\recovery`,
-      `${sd}\\boot`,
-      home,
-      path.join(home, 'appdata'),
-      path.join(home, 'appdata', 'local'),
-      path.join(home, 'appdata', 'roaming'),
-      path.join(home, 'appdata', 'locallow'),
-      path.join(home, 'documents'),
-      path.join(home, 'desktop'),
-      path.join(home, 'downloads'),
-      path.join(home, 'pictures'),
-      path.join(home, 'music'),
-      path.join(home, 'videos'),
-      path.join(home, 'onedrive'),
-    ].map((x) => x.toLowerCase()),
-  );
-  if (exact.has(n)) return 'protected-folder';
-  if (n.startsWith(sysRoot + '\\') && !n.startsWith(sysRoot + '\\temp')) return 'windows';
-  const base = path.basename(n);
-  if (/^[a-z]:\\[^\\]+$/.test(n) && ['pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'bootmgr'].includes(base)) return 'system-file';
-  return null;
-}
-
-/** Deletes as much as possible, continuing past locked files. Returns true if nothing is left. */
-async function removeBestEffort(p: string): Promise<boolean> {
-  try {
-    await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 1 });
-    return !fs.existsSync(p);
-  } catch {
-    /* partial: fall back to entry-by-entry */
-  }
-  let st: fs.Stats;
-  try {
-    st = await fs.promises.lstat(p);
-  } catch {
-    return true;
-  }
-  if (st.isDirectory() && !st.isSymbolicLink()) {
-    let names: string[] = [];
-    try {
-      names = await fs.promises.readdir(p);
-    } catch {
-      return false;
-    }
-    let all = true;
-    for (let i = 0; i < names.length; i += 16) {
-      const res = await Promise.all(names.slice(i, i + 16).map((n) => removeBestEffort(path.join(p, n))));
-      if (res.includes(false)) all = false;
-    }
-    if (!all) return false;
-    try {
-      await fs.promises.rmdir(p);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  try {
-    await fs.promises.unlink(p);
-    return true;
-  } catch {
-    try {
-      await fs.promises.chmod(p, 0o666);
-      await fs.promises.unlink(p);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-}
-
 function relaunchElevated(resumeRoot?: string): Promise<boolean> {
+  if (isMac) return Promise.resolve(false);
   const quoteArg = (a: string) => '"' + a.replace(/(\\+)$/, '$1$1') + '"';
   const args: string[] = [];
   if (!app.isPackaged) args.push(app.getAppPath());
@@ -286,18 +204,35 @@ function relaunchElevated(resumeRoot?: string): Promise<boolean> {
   );
 }
 
+async function macOperations(paths: string[], run: (p: string) => Promise<void>): Promise<OpResult> {
+  const res: OpResult = { ok: [], failed: [] };
+  for (const p of paths) {
+    try {
+      await run(p);
+      res.ok.push(p);
+    } catch (e) {
+      res.failed.push({ path: p, error: String((e as Error).message ?? e) });
+    }
+  }
+  return res;
+}
+
 // ------------------------------------------------------------------ IPC
 
 function registerIpc() {
   ipcMain.handle('startup', (): StartupInfo => {
     const scan = argValue('scan');
-    return { elevated: isElevated(), autoScan: scan, systemDrive, home: recordDir ? path.join(path.dirname(os.homedir()), REDACT_USER) : os.homedir(), version: app.getVersion() };
+    return { platform: isMac ? 'darwin' : 'win32', elevated: isElevated(), autoScan: scan, systemDrive, home: recordDir ? path.join(path.dirname(os.homedir()), REDACT_USER) : os.homedir(), version: app.getVersion() };
   });
   ipcMain.handle('drives', async (_e, refresh?: boolean) => {
+    if (isMac) return macDrives();
     if (!drivesCache || refresh) drivesCache = listDrives();
     return drivesCache;
   });
   ipcMain.handle('relaunchElevated', (_e, root?: string) => relaunchElevated(root));
+  ipcMain.handle('openDiskAccessSettings', async () => {
+    if (isMac) await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles');
+  });
   ipcMain.handle('chooseFolder', async () => {
     const r = await dialog.showOpenDialog(win!, { properties: ['openDirectory'] });
     return r.canceled ? null : r.filePaths[0];
@@ -313,69 +248,52 @@ function registerIpc() {
   ipcMain.handle('openPath', (_e, p: string) => shell.openPath(p));
   ipcMain.handle('reveal', (_e, p: string) => shell.showItemInFolder(p));
   ipcMain.handle('copyText', (_e, t: string) => clipboard.writeText(t));
-  ipcMain.handle('space', async (_e, root: string) => {
-    try {
-      const s = await fs.promises.statfs(root);
-      return { total: s.blocks * s.bsize, free: s.bavail * s.bsize };
-    } catch {
-      return { total: 0, free: 0 };
-    }
-  });
+  ipcMain.handle('space', (_e, root: string) => volumeSpace(root));
 
-  ipcMain.handle('trash', async (_e, paths: string[]): Promise<OpResult> => {
-    const res: OpResult = { ok: [], failed: [] };
-    for (const p of paths) {
-      const why = protectedReason(p);
-      if (why) {
-        res.failed.push({ path: p, error: why });
-        continue;
-      }
-      try {
-        await shell.trashItem(p);
-        res.ok.push(p);
-      } catch (e) {
-        res.failed.push({ path: p, error: String((e as Error).message ?? e) });
-      }
-    }
-    return res;
-  });
+  async function cleanup(paths: string[], mode: DeleteMode) {
+    let last = 0, sent = 0, processed = 0;
+    const report = () => {
+      sent = processed;
+      win?.webContents.send('engine:event', { type: 'cleanup', data: { processed } });
+    };
+    const onProgress = (count: number) => {
+      processed = count;
+      const now = Date.now();
+      if (now - last < 100) return;
+      last = now;
+      report();
+    };
+    const result = isMac
+      ? await macOperations(paths, async (p) => {
+          if (mode === 'trash') {
+            try {
+              const { target } = await macMutationTarget(p, os.homedir(), os.tmpdir());
+              await shell.trashItem(target);
+            } finally {
+              onProgress(processed + 1);
+            }
+          } else {
+            const offset = processed;
+            await removeMacPath(p, mode, os.homedir(), os.tmpdir(), (n) => onProgress(offset + n));
+          }
+        })
+      : await cleanupPaths(paths, mode, onProgress, (p) => shell.trashItem(p));
+    // Flush the last batch before the renderer advances to its refresh phase.
+    if (processed !== sent) report();
+    return result;
+  }
 
-  ipcMain.handle('remove', async (_e, paths: string[], mode: 'permanent' | 'contents'): Promise<OpResult> => {
-    const res: OpResult = { ok: [], failed: [] };
-    for (const p of paths) {
-      const why = protectedReason(p);
-      if (why) {
-        res.failed.push({ path: p, error: why });
-        continue;
-      }
-      if (mode === 'contents') {
-        let names: string[] = [];
-        try {
-          names = await fs.promises.readdir(p);
-        } catch (e) {
-          res.failed.push({ path: p, error: String((e as Error).message ?? e) });
-          continue;
-        }
-        let all = true;
-        for (let i = 0; i < names.length; i += 8) {
-          const r = await Promise.all(names.slice(i, i + 8).map((n) => removeBestEffort(path.join(p, n))));
-          if (r.includes(false)) all = false;
-        }
-        if (all) res.ok.push(p);
-        else res.failed.push({ path: p, error: 'in-use' });
-      } else if (await removeBestEffort(p)) {
-        res.ok.push(p);
-      } else {
-        res.failed.push({ path: p, error: 'in-use' });
-      }
-    }
-    return res;
-  });
+  ipcMain.handle('trash', (_e, paths: string[]) => cleanup(paths, 'trash'));
+  ipcMain.handle('remove', (_e, paths: string[], mode: 'permanent' | 'contents') => cleanup(paths, mode));
 
   ipcMain.handle('emptyRecycleBin', async (_e, root: string): Promise<OpResult> => {
+    if (isMac) return macOperations([root], async () => {
+      const { trashPath, volume } = await macScanScope(root);
+      await emptyMacTrash(trashPath, volume === '/' ? os.homedir() : volume);
+    });
     const letter = /^[a-z]/i.exec(root)?.[0]?.toUpperCase() ?? systemDrive[0];
     try {
-      await runPowerShell(`Clear-RecycleBin -DriveLetter ${letter} -Force -ErrorAction SilentlyContinue`, 120000);
+      await runPowerShell(`Clear-RecycleBin -DriveLetter ${letter} -Force -ErrorAction Stop`, 120000);
       return { ok: [root], failed: [] };
     } catch (e) {
       return { ok: [], failed: [{ path: root, error: String((e as Error).message ?? e) }] };
@@ -383,6 +301,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('diskCleanup', (_e, root: string) => {
+    if (isMac) return;
     const letter = /^[a-z]/i.exec(root)?.[0]?.toUpperCase() ?? systemDrive[0];
     spawn('cleanmgr.exe', [`/d`, letter], { detached: true, stdio: 'ignore' }).unref();
   });
@@ -391,6 +310,7 @@ function registerIpc() {
     saveChrome(o);
     if (!win) return;
     win.setBackgroundColor(o.color);
+    if (isMac) return;
     try {
       win.setTitleBarOverlay({ color: o.color, symbolColor: o.symbol, height: 48 });
     } catch {
@@ -432,7 +352,9 @@ function createWindow() {
     backgroundColor: chrome.color,
     title: 'Dustmap',
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: chrome.color, symbolColor: chrome.symbol, height: 48 },
+    ...(isMac
+      ? { trafficLightPosition: { x: 14, y: 18 } }
+      : { titleBarOverlay: { color: chrome.color, symbolColor: chrome.symbol, height: 48 } }),
     icon: path.join(__dirname, 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
@@ -488,11 +410,15 @@ function createWindow() {
 
 app.whenReady().then(() => {
   registerIpc();
-  drivesCache = listDrives();
+  if (!isMac) drivesCache = listDrives();
   createWindow();
 });
 
 app.on('window-all-closed', () => {
   engine.kill();
-  app.quit();
+  if (!isMac) app.quit();
+});
+
+app.on('activate', () => {
+  if (!win) createWindow();
 });

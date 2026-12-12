@@ -1,22 +1,28 @@
 {
   "name": "dustmap",
   "productName": "Dustmap",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Dustmap: a fast, beautiful disk space analyzer. See what fills your drive, find what's gathering dust and clean up safely.",
   "private": true,
   "author": "Dustmap contributors",
   "license": "MIT",
   "main": "dist-electron/main.cjs",
   "scripts": {
+    "dist:lite": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-lite.ps1",
+    "test:lite": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-lite.ps1 -Test",
     "dev": "node scripts/dev.mjs",
     "build": "node scripts/build.mjs",
     "start": "node scripts/build.mjs && electron .",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node scripts/build.mjs --engine-only && node dist-electron/cli.cjs --selftest",
+    "test": "node scripts/build.mjs --engine-only && node dist-electron/cli.cjs --selftest && node scripts/test.mjs",
     "bench": "node scripts/build.mjs --engine-only && node dist-electron/cli.cjs",
-    "dist": "node scripts/build.mjs && electron-builder --win",
+    "dist": "node scripts/build.mjs --require-native && electron-builder",
     "video:record": "node scripts/build.mjs && electron . --record=video-out/take --theme=dark --lang=en",
-    "video:compose": "electron scripts/video/compose.cjs --in=video-out/take --out=video-out/dustmap-demo.mp4"
+    "video:compose": "electron scripts/video/compose.cjs --in=video-out/take --out=video-out/dustmap-demo.mp4",
+    "bench:browse": "node scripts/bench-browse.mjs",
+    "test:ui": "node scripts/test-cleanup-ui.mjs",
+    "dist:mac-lite": "node scripts/build-mac-lite.mjs",
+    "test:mac-lite": "node scripts/build-mac-lite.mjs --test"
   },
   "build": {
     "appId": "io.github.dustmap",
@@ -33,7 +39,8 @@
       "package.json"
     ],
     "asarUnpack": [
-      "dist-electron/sc-walker.exe"
+      "dist-electron/sc-walker.exe",
+      "dist-electron/mac-walker"
     ],
     "electronLanguages": [
       "en-US",
@@ -43,6 +50,7 @@
       "es-419"
     ],
     "compression": "maximum",
+    "afterExtract": "scripts/windows-runtime.cjs",
     "win": {
       "target": [
         "nsis",
@@ -50,8 +58,16 @@
       ],
       "icon": "assets/icon.png"
     },
+    "mac": {
+      "target": "dmg",
+      "icon": "assets/icon.png",
+      "artifactName": "Dustmap-${version}-mac-${arch}.${ext}",
+      "category": "public.app-category.utilities",
+      "minimumSystemVersion": "13.0.0"
+    },
     "nsis": {
       "oneClick": false,
+      "differentialPackage": false,
       "allowToChangeInstallationDirectory": true,
       "artifactName": "Dustmap-Setup-${version}.${ext}"
     },

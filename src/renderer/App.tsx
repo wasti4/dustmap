@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { CircleCheck, CircleX, House, Info, Search, SlidersHorizontal, X, Zap } from 'lucide-react';
+import { CircleCheck, CircleX, Copy, House, Info, Minus, Search, SlidersHorizontal, Square, X, Zap } from 'lucide-react';
 import { api } from './lib/api';
 import { LOGO_DOTS } from './lib/logo';
 import { useT, type TKey } from './lib/i18n';
@@ -23,7 +23,8 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey && e.key.toLowerCase() === 'f') || (e.key === '/' && !(e.target instanceof HTMLInputElement))) {
+      if (getState().dialog || getState().cleanup) return;
+      if (((getState().startup?.platform === 'darwin' ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === 'f') || (e.key === '/' && !(e.target instanceof HTMLInputElement))) {
         const el = document.getElementById('global-search') as HTMLInputElement | null;
         if (el) {
           e.preventDefault();
@@ -46,11 +47,11 @@ export function App() {
         }
       }}
       onDragLeave={(e) => e.currentTarget === e.target && setDrag(false)}
-      onDrop={(e) => {
+      onDrop={async (e) => {
         e.preventDefault();
         setDrag(false);
         const f = e.dataTransfer.files[0];
-        const p = f ? api.pathForFile(f) : '';
+        const p = f ? await api.pathForFile(f) : '';
         if (p) startScan(p);
       }}
     >
@@ -69,6 +70,7 @@ function TitleBar() {
   const summary = useStore((s) => s.summary);
   const scanRoot = useStore((s) => s.scanRoot);
   const search = useStore((s) => s.search);
+  const mac = useStore((s) => s.startup?.platform === 'darwin');
   const prevTab = useRef<Tab>('folders');
   const root = summary?.root ?? scanRoot;
 
@@ -79,7 +81,7 @@ function TitleBar() {
   };
 
   return (
-    <header className="titlebar">
+    <header className={mac ? 'titlebar mac' : 'titlebar'}>
       <div className="brand">
         <Logo />
         <span>{t('app.name')}</span>
@@ -109,14 +111,36 @@ function TitleBar() {
                 <X size={14} />
               </button>
             ) : (
-              <kbd>Ctrl F</kbd>
+              <kbd>{mac ? '⌘ F' : 'Ctrl F'}</kbd>
             )}
           </label>
         </>
       )}
       <span className="tb-spacer" />
       <IconButton icon={SlidersHorizontal} label={t('app.settings')} onClick={() => setState({ dialog: { type: 'settings' } })} />
+      {window.dustmapWindow && <WindowControls frame={window.dustmapWindow} />}
     </header>
+  );
+}
+
+function WindowControls({ frame }: { frame: NonNullable<Window['dustmapWindow']> }) {
+  const t = useT();
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => frame.onMaximized(setMaximized), [frame]);
+  const buttons = [
+    ['minimize', t('window.minimize'), Minus],
+    ['maximize', t(maximized ? 'window.restore' : 'window.maximize'), maximized ? Copy : Square],
+    ['close', t('window.close'), X],
+  ] as const;
+  return (
+    <div className="window-controls">
+      {buttons.map(([command, label, Icon]) => (
+        <button type="button" key={command} className={command} aria-label={label} title={label}
+          onClick={() => frame.send(command)}>
+          <Icon size={command === 'maximize' ? 13 : 16} strokeWidth={1.65} aria-hidden />
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -139,18 +163,20 @@ function Workspace() {
   const summary = useStore((s) => s.summary);
   const elevated = useStore((s) => !!s.startup?.elevated);
   const turbo = useStore((s) => s.prefs.turbo);
+  const mac = useStore((s) => s.startup?.platform === 'darwin');
   return (
     <div className="workspace">
       <aside className="col-left">
         <Widget />
         <InsightList />
-        {summary && !scanning && summary.errors > 0 && !elevated && (
+        {summary && !scanning && summary.errors > 0 && (mac || !elevated) && (
           <p className="note">
             <Info size={14} aria-hidden />
             {t('w.unreadable', { count: fmtCount(summary.errors, lang) })}
+            {mac && <Button small onClick={() => void api.openDiskAccessSettings()}>{t('mac.diskAccess.open')}</Button>}
           </p>
         )}
-        {summary && !scanning && summary.isVolume && summary.mode === 'walk' && !elevated && turbo && (
+        {summary && !scanning && summary.isVolume && summary.mode === 'walk' && !mac && !elevated && turbo && (
           <div className="turbo compact">
             <Zap size={16} aria-hidden />
             <div className="small">{t('turbo.body')}</div>

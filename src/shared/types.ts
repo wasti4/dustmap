@@ -34,10 +34,11 @@ export const NF = {
 export type Metric = 'alloc' | 'size';
 export type SortKey = 'value' | 'name' | 'files' | 'mtime' | 'last';
 export type ScanMode = 'mft' | 'walk';
+export type DesktopPlatform = 'win32' | 'darwin';
 
 export interface DriveInfo {
-  root: string; // "C:\\"
-  letter: string; // "C"
+  root: string; // Windows drive root or macOS mount point
+  letter?: string; // Windows drive letter
   label: string;
   fs: string;
   total: number;
@@ -206,11 +207,13 @@ export interface OpResult {
 }
 
 export type EngineEvent =
+  | { type: 'cleanup'; data: { processed: number } }
   | { type: 'progress'; data: ScanProgress }
   | { type: 'done'; data: ScanSummary }
   | { type: 'error'; data: { scanId: number; message: string } };
 
 export interface StartupInfo {
+  platform: DesktopPlatform;
   elevated: boolean;
   autoScan?: string;
   systemDrive: string;
@@ -221,10 +224,11 @@ export interface StartupInfo {
 /** API exposed to the renderer by the preload script as `window.storage`. */
 export interface StorageApi {
   startup(): Promise<StartupInfo>;
-  drives(): Promise<DriveInfo[]>;
+  drives(refresh?: boolean): Promise<DriveInfo[]>;
+  openDiskAccessSettings(): Promise<void>;
   relaunchElevated(resumeRoot?: string): Promise<boolean>;
   chooseFolder(): Promise<string | null>;
-  pathForFile(file: File): string;
+  pathForFile(file: File): string | Promise<string>;
   engine<T = unknown>(method: string, params?: unknown): Promise<T>;
   onEngineEvent(cb: (ev: EngineEvent) => void): () => void;
   openPath(path: string): Promise<string>;

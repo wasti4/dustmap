@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Info, ShieldCheck, TriangleExclamationPoint, Zap } from 'lucide-react';
 import { Cat, type NodeInfo } from '../../shared/types';
-import { engine } from '../lib/api';
+import { CleanupDialog } from './CleanupDialog';
+import { api, engine } from '../lib/api';
 import { detectLang, LANG_NAMES, useT, type Lang, type LangPref } from '../lib/i18n';
 import { fmtBytes, fmtCount, shortPath } from '../lib/format';
 import { elevate, removeItems, runInsight, setPrefs, setState, useStore, type Dialog } from '../state';
@@ -10,7 +11,10 @@ import { INSIGHT_CAT } from './Widget';
 
 export function Dialogs() {
   const dialog = useStore((s) => s.dialog);
+  const cleanup = useStore((s) => s.cleanup);
   const close = () => setState({ dialog: null });
+  if (cleanup) return <CleanupDialog job={cleanup} />;
+  if (dialog?.type === 'cleanupEnd') return <CleanupDialog job={dialog.job} />;
   if (!dialog) return null;
   if (dialog.type === 'remove') return <RemoveDialog d={dialog} onClose={close} />;
   if (dialog.type === 'insight') return <InsightDialog d={dialog} onClose={close} />;
@@ -23,7 +27,6 @@ function RemoveDialog({ d, onClose }: { d: Extract<Dialog, { type: 'remove' }>; 
   const t = useT();
   const lang = useStore((s) => s.lang);
   const metric = useStore((s) => s.prefs.metric);
-  const busy = useStore((s) => s.busy);
   const home = useStore((s) => s.startup?.home ?? '');
   const bytes = d.items.reduce((a, n) => a + (metric === 'size' ? n.size : n.alloc), 0);
   const risky = d.items.some((n) => RISKY.has(n.cat));
@@ -31,15 +34,14 @@ function RemoveDialog({ d, onClose }: { d: Extract<Dialog, { type: 'remove' }>; 
   return (
     <Modal
       title={title}
-      onClose={busy ? () => undefined : onClose}
+      onClose={onClose}
       footer={
         <>
-          <Button kind="ghost" onClick={onClose} disabled={busy}>
+          <Button kind="ghost" onClick={onClose}>
             {t('dlg.cancel')}
           </Button>
-          <Button kind={d.mode === 'permanent' ? 'danger' : 'primary'} onClick={() => void removeItems(d.items, d.mode)} disabled={busy} autoFocus>
-            {busy ? <Spinner size={14} /> : null}
-            {busy ? t('dlg.working') : d.mode === 'permanent' ? t('dlg.delete') : t('dlg.trash')}
+          <Button kind={d.mode === 'permanent' ? 'danger' : 'primary'} onClick={() => void removeItems(d.items, d.mode)} autoFocus>
+            {d.mode === 'permanent' ? t('dlg.delete') : t('dlg.trash')}
           </Button>
         </>
       }
@@ -69,7 +71,6 @@ function RemoveDialog({ d, onClose }: { d: Extract<Dialog, { type: 'remove' }>; 
 function InsightDialog({ d, onClose }: { d: Extract<Dialog, { type: 'insight' }>; onClose: () => void }) {
   const t = useT();
   const lang = useStore((s) => s.lang);
-  const busy = useStore((s) => s.busy);
   const home = useStore((s) => s.startup?.home ?? '');
   const ins = d.insight;
   const [items, setItems] = useState<NodeInfo[] | null>(null);
@@ -90,13 +91,12 @@ function InsightDialog({ d, onClose }: { d: Extract<Dialog, { type: 'insight' }>
 
   const chosen = useMemo(() => (items ?? []).filter((n) => !selectable || sel.has(n.id)), [items, sel, selectable]);
   const bytes = chosen.reduce((a, n) => a + n.alloc, 0);
-  const root = useStore((s) => s.summary?.root ?? '');
 
   let action: React.ReactNode = null;
   if (ins.action === 'emptyTrash')
     action = (
-      <Button kind="danger" onClick={() => void runInsight(ins, items ?? [], 'permanent')} disabled={busy || !items}>
-        {busy ? t('dlg.working') : t('dlg.empty')}
+      <Button kind="danger" onClick={() => void runInsight(ins, items ?? [], 'permanent')} disabled={!items}>
+        {t('dlg.empty')}
       </Button>
     );
   else if (ins.action === 'diskCleanup')
@@ -107,9 +107,8 @@ function InsightDialog({ d, onClose }: { d: Extract<Dialog, { type: 'insight' }>
     );
   else if (ins.action === 'review')
     action = (
-      <Button kind={ins.deleteMode === 'trash' ? 'primary' : 'danger'} onClick={() => void runInsight(ins, chosen, ins.deleteMode)} disabled={busy || !chosen.length}>
-        {busy ? <Spinner size={14} /> : null}
-        {busy ? t('dlg.working') : ins.deleteMode === 'trash' ? `${t('dlg.trash')} · ${fmtBytes(bytes, lang)}` : t('dlg.clear', { size: fmtBytes(bytes, lang) })}
+      <Button kind={ins.deleteMode === 'trash' ? 'primary' : 'danger'} onClick={() => void runInsight(ins, chosen, ins.deleteMode)} disabled={!chosen.length}>
+        {ins.deleteMode === 'trash' ? `${t('dlg.trash')} · ${fmtBytes(bytes, lang)}` : t('dlg.clear', { size: fmtBytes(bytes, lang) })}
       </Button>
     );
 
@@ -123,11 +122,11 @@ function InsightDialog({ d, onClose }: { d: Extract<Dialog, { type: 'insight' }>
           <span className="muted">{fmtBytes(ins.bytes, lang)}</span>
         </span>
       }
-      onClose={busy ? () => undefined : onClose}
+      onClose={onClose}
       footer={
         <>
           <span className="muted small mode-note">{ins.action === 'review' ? (ins.deleteMode === 'trash' ? t('ins.recycle') : t('ins.permanent')) : ''}</span>
-          <Button kind="ghost" onClick={onClose} disabled={busy}>
+          <Button kind="ghost" onClick={onClose}>
             {ins.action === 'info' ? t('dlg.close') : t('dlg.cancel')}
           </Button>
           {action}
@@ -145,7 +144,7 @@ function InsightDialog({ d, onClose }: { d: Extract<Dialog, { type: 'insight' }>
               {selectable && <Checkbox checked={sel.has(n.id)} onChange={() => setSel((s) => toggled(s, n.id))} label={n.name} />}
               <NodeIcon node={n} size={16} />
               <span className="ellipsis" title={n.path}>
-                {shortPath(n.path ?? n.name, home).replace(root.replace(/\\$/, ''), '') || n.name}
+                {shortPath(n.path ?? n.name, home)}
               </span>
               <span className="num muted">{fmtBytes(n.alloc, lang)}</span>
             </div>
@@ -168,6 +167,7 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
   const prefs = useStore((s) => s.prefs);
   const startup = useStore((s) => s.startup);
   const elevated = !!startup?.elevated;
+  const mac = startup?.platform === 'darwin';
   return (
     <Modal title={t('set.title')} onClose={onClose} width={520} footer={<Button onClick={onClose}>{t('dlg.close')}</Button>}>
       <div className="settings">
@@ -225,23 +225,35 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
             ]}
           />
         </div>
-        <div className="set-row">
-          <span>
-            <Zap size={14} aria-hidden /> {t('set.turbo')}
-            <small className="muted">{t('set.turboHint')}</small>
-          </span>
-          <Switch checked={prefs.turbo} onChange={(v) => setPrefs({ turbo: v })} label={t('set.turbo')} />
-        </div>
-        <div className="set-row set-admin">
-          <span>
-            <ShieldCheck size={14} aria-hidden /> {elevated ? t('set.admin') : t('set.user')}
-          </span>
-          {!elevated && (
-            <Button small icon={Zap} onClick={() => void elevate()}>
-              {t('turbo.enable')}
-            </Button>
-          )}
-        </div>
+        {mac ? (
+          <div className="set-row">
+            <span>
+              <ShieldCheck size={14} aria-hidden /> {t('mac.diskAccess.title')}
+              <small className="muted">{t('mac.diskAccess.hint')}</small>
+            </span>
+            <Button small onClick={() => void api.openDiskAccessSettings()}>{t('mac.diskAccess.open')}</Button>
+          </div>
+        ) : (
+          <>
+            <div className="set-row">
+              <span>
+                <Zap size={14} aria-hidden /> {t('set.turbo')}
+                <small className="muted">{t('set.turboHint')}</small>
+              </span>
+              <Switch checked={prefs.turbo} onChange={(v) => setPrefs({ turbo: v })} label={t('set.turbo')} />
+            </div>
+            <div className="set-row set-admin">
+              <span>
+                <ShieldCheck size={14} aria-hidden /> {elevated ? t('set.admin') : t('set.user')}
+              </span>
+              {!elevated && (
+                <Button small icon={Zap} onClick={() => void elevate()}>
+                  {t('turbo.enable')}
+                </Button>
+              )}
+            </div>
+          </>
+        )}
         <p className="muted small">{t('set.about', { v: startup?.version ?? '' })}</p>
       </div>
     </Modal>

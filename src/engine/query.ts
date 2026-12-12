@@ -21,7 +21,8 @@ import {
   type TreemapResult,
 } from '../shared/types';
 import { Tree, F_DIR, F_LINK } from './tree';
-import { CTX_DL, CTX_TEMP, ctxCat, extOf, INSTALLER_EXTS } from './classify';
+import { cleanupKind } from '../shared/cache';
+import { CACHE_NAMES, CTX_DL, ctxCat, extOf, INSTALLER_EXTS } from './classify';
 import type { ScanState } from './scanner';
 
 const MB = 1024 * 1024;
@@ -101,21 +102,60 @@ class TopK {
   }
 }
 
+interface ChildOrder {
+  id: number;
+  metric: Metric;
+  sort: SortKey;
+  desc: boolean;
+  ids: number[];
+  end: number;
+  rest: number;
+}
+
+// Keep one sorted folder and a few small category breakdowns per live scan.
+// Never retain the scan itself or a full set of NodeInfo objects.
+const MAX_CACHED_CHILDREN = 1_000_000;
+const browsing = new WeakMap<Tree, { revision: number; order?: ChildOrder; categories: Map<number, CatTotal[]> }>();
+let nameCollator: Intl.Collator | undefined;
+
+function browseCache(t: Tree) {
+  let cache = browsing.get(t);
+  if (cache?.revision !== t.revision) {
+    cache = { revision: t.revision, categories: new Map() };
+    browsing.set(t, cache);
+  }
+  return cache;
+}
+
 export function categoryTotals(t: Tree, from: number): CatTotal[] {
+  const cache = t.isDir(from) ? browseCache(t).categories : null;
+  const cached = cache?.get(from);
+  if (cached) return cached.map((c) => ({ ...c }));
   const cats: CatTotal[] = Array.from({ length: CAT_COUNT }, () => ({ alloc: 0, size: 0, count: 0 }));
-  const stack = [from];
-  while (stack.length) {
-    const id = stack.pop()!;
-    const f = t.flags[id];
+  const { flags, alloc, size, cat, first, next, parent } = t;
+  // Follow parent links back to this folder instead of stacking every file.
+  let id = from;
+  for (;;) {
+    const f = flags[id];
     if (f & F_DIR) {
-      if (t.alloc[id] > 0) cats[t.cat[id]].alloc += t.alloc[id];
-      for (let c = t.first[id]; c !== -1; c = t.next[c]) stack.push(c);
+      if (alloc[id] > 0) cats[cat[id]].alloc += alloc[id];
+      if (first[id] !== -1) {
+        id = first[id];
+        continue;
+      }
     } else if (!(f & F_LINK)) {
-      const c = cats[t.cat[id]];
-      c.alloc += t.alloc[id];
-      c.size += t.size[id];
+      const c = cats[cat[id]];
+      c.alloc += alloc[id];
+      c.size += size[id];
       c.count++;
     }
+    while (id !== from && next[id] === -1) id = parent[id];
+    if (id === from) break;
+    id = next[id];
+  }
+  if (cache) {
+    if (cache.size >= 8) cache.clear();
+    cache.set(from, cats.map((c) => ({ ...c })));
   }
   return cats;
 }
@@ -148,24 +188,40 @@ export function children(
   p: { id: number; sort?: SortKey; desc?: boolean; metric: Metric; offset?: number; limit?: number },
 ): ChildrenPage {
   const t = s.tree;
+  if (!t.alive(p.id)) return { id: p.id, items: [], total: 0, restValue: 0 };
   const val = values(t, p.metric);
-  const ids = t.alive(p.id) ? t.childIds(p.id) : [];
   const sort = p.sort ?? 'value';
-  const dir = (p.desc ?? sort !== 'name') ? -1 : 1;
-  const key: Record<SortKey, (a: number, b: number) => number> = {
-    value: (a, b) => val[a] - val[b],
-    name: (a, b) => t.names[a].localeCompare(t.names[b], undefined, { numeric: true, sensitivity: 'base' }),
-    files: (a, b) => t.aFiles[a] - t.aFiles[b] || val[a] - val[b],
-    mtime: (a, b) => t.mtime[a] - t.mtime[b],
-    last: (a, b) => t.aLast[a] - t.aLast[b],
-  };
-  const cmp = key[sort];
-  ids.sort((a, b) => dir * cmp(a, b));
+  const desc = p.desc ?? sort !== 'name';
+  const cache = browseCache(t);
+  let order = cache.order;
+  if (!order || order.id !== p.id || order.sort !== sort || order.desc !== desc || order.metric !== p.metric) {
+    const ids = t.childIds(p.id);
+    const dir = desc ? -1 : 1;
+    if (sort === 'name') {
+      nameCollator ??= new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+      const compare = nameCollator.compare;
+      ids.sort((a, b) => dir * compare(t.names[a], t.names[b]));
+    } else {
+      const key = sort === 'files' ? t.aFiles : sort === 'mtime' ? t.mtime : sort === 'last' ? t.aLast : val;
+      ids.sort((a, b) => dir * (key[a] - key[b] || (sort === 'files' ? val[a] - val[b] : 0)));
+    }
+    order = { id: p.id, metric: p.metric, sort, desc, ids, end: ids.length, rest: 0 };
+    cache.order = ids.length <= MAX_CACHED_CHILDREN ? order : undefined;
+  }
+  const { ids } = order;
   const offset = p.offset ?? 0;
-  const limit = p.limit ?? 300;
-  const page = ids.slice(offset, offset + limit);
+  const end = offset + (p.limit ?? 300);
+  const page = ids.slice(offset, end);
+  // Explorer grows its visible prefix. Subtract only the new rows when exact.
   let rest = 0;
-  for (let i = offset + limit; i < ids.length; i++) rest += val[ids[i]];
+  if (order.end <= end && end <= ids.length && Number.isSafeInteger(order.rest)) {
+    rest = order.rest;
+    for (let i = order.end; i < end; i++) rest -= val[ids[i]];
+  } else {
+    for (let i = end; i < ids.length; i++) rest += val[ids[i]];
+  }
+  order.end = end;
+  order.rest = rest;
   return { id: p.id, items: page.map((id) => nodeInfo(t, id)), total: ids.length, restValue: rest };
 }
 
@@ -418,7 +474,7 @@ const REBUILDABLE: Record<string, (sib: string[]) => boolean> = {
 
 const ACTION_ORDER: InsightKind[] = ['trash', 'caches', 'temp', 'devJunk', 'installers', 'oldDownloads', 'largeOld', 'windowsOld', 'hibernation'];
 
-export function computeInsights(s: ScanState): Insight[] {
+export function computeInsights(s: ScanState, env?: NodeJS.ProcessEnv): Insight[] {
   const t = s.tree;
   const now = Date.now() / 1000;
   const mk = (kind: InsightKind, action: Insight['action'], deleteMode: Insight['deleteMode']): Insight => ({ kind, bytes: 0, count: 0, ids: [], action, deleteMode });
@@ -438,6 +494,9 @@ export function computeInsights(s: ScanState): Insight[] {
     ins.bytes += t.aAlloc[id];
   };
   const lowerKids = (id: number) => t.childIds(id).map((c) => t.names[c].toLowerCase());
+
+  const mac = s.mac;
+  if (mac && s.root === mac.trashPath && t.aAlloc[s.rootId] > 0) add(I.trash, s.rootId);
 
   const scanDownloads = (dl: number) => {
     for (let c = t.first[dl]; c !== -1; c = t.next[c]) {
@@ -466,23 +525,37 @@ export function computeInsights(s: ScanState): Insight[] {
       if (f & F_DIR) {
         const cctx = t.ctx[c];
         const ccat = ctxCat(cctx);
-        if (cd === 1 && ccat === Cat.trash) {
+        if (mac && ccat === Cat.trash) {
+          const full = t.path(c);
+          if (full === mac.trashPath && v > 0) add(I.trash, c);
+          else if (mac.trashPath.startsWith(full + '/')) stack.push(c, cd);
+          continue;
+        }
+        if (!mac && cd === 1 && ccat === Cat.trash) {
           if (v > 0) add(I.trash, c);
           continue;
         }
-        if (cd === 1 && lower === 'windows.old') {
+        if (!mac && cd === 1 && lower === 'windows.old') {
           add(I.windowsOld, c);
           continue;
         }
-        if (cctx & CTX_TEMP && !(pctx & CTX_TEMP)) {
-          if (v >= MB) add(I.temp, c);
-          continue;
+        // Build full paths only for plausible candidates. The display category
+        // alone cannot distinguish an app cache from source code or user data.
+        if (!mac && v >= MB && (lower === 'temp' || CACHE_NAMES.has(lower))) {
+          const kind = cleanupKind(t.path(c), env);
+          if (kind) {
+            if (kind === 'temp' || v >= 4 * MB) add(I[kind], c);
+            continue;
+          }
         }
         if (ccat === Cat.caches && pcat !== Cat.caches) {
-          if (v >= 4 * MB) add(I.caches, c);
+          if (mac && v >= 4 * MB) {
+            const full = t.path(c);
+            if (mac.cacheRoots.some((dir) => full === dir || full.startsWith(dir + '/'))) add(I.caches, c);
+          }
           continue;
         }
-        const rule = REBUILDABLE[lower];
+        const rule = Object.hasOwn(REBUILDABLE, lower) ? REBUILDABLE[lower] : undefined;
         if (rule && pcat !== Cat.system && pcat !== Cat.apps) {
           siblings ??= lowerKids(id);
           if (rule(siblings)) {
@@ -497,7 +570,7 @@ export function computeInsights(s: ScanState): Insight[] {
           continue;
         }
         if (v >= MB) stack.push(c, cd);
-      } else if (cd === 1 && lower === 'hiberfil.sys') {
+      } else if (!mac && cd === 1 && lower === 'hiberfil.sys') {
         if (v >= GB) add(I.hibernation, c);
       } else if (v >= 512 * MB && !MANAGED.has(pcat) && t.aLast[c] > 0 && t.aLast[c] < now - 365 * DAY) {
         add(I.largeOld, c);

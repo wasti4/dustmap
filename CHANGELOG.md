@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+### Desktop apps
+
+- Add Windows Lite using WebView2 with window controls in the app header. Keep both Electron packages.
+- Bring the macOS preview to the shared codebase with a native directory reader, APFS hard-link accounting and Electron builds for Apple Silicon and Intel.
+- Add a WKWebView preview for Mac. CI builds it separately from public release packages.
+
+### Cleanup
+
+- Show one animated panel with completion percentage and remaining time when available. [Watch the recording](assets/cleanup/cleanup.mp4).
+- Keep cache suggestions within recognized locations. Exclude installed packages and unrelated folders named `constructor` or `__proto__` from automatic cleanup suggestions.
+- Distinguish moving to Trash from recovering space. Refresh the Mac index after a change so other hard links inherit their allocation.
+
+### Performance and verification
+
+- Reuse the last folder sort and up to eight category summaries. Update shared ancestors once per removal batch.
+- Add a [reproducible comparison](docs/benchmarks.md) with package sizes, first and repeated queries and index updates.
+- Cover cleanup progress and errors, reduced motion, invalid scanner records, deep trees, links and cache boundaries with regression tests.
+
 ## 0.1.1
 
 - Fixed the layout in small windows. The overview and explorer stack vertically, and the explorer hides columns as space runs out.
