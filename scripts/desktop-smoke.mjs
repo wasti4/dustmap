@@ -10,6 +10,9 @@ import { createRequire } from 'node:module';
 
 const mac = process.platform === 'darwin';
 const supplied = process.argv[2];
+const waitMs = 40_000;
+// A cold renderer in a mounted DMG can take longer than a normal IPC round trip.
+const evaluationMs = mac && supplied ? waitMs : 12_000;
 const executable = supplied ?? createRequire(import.meta.url)('electron');
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'dustmap-desktop-'));
 const root = await fs.realpath(temp);
@@ -37,7 +40,7 @@ child.on('error', (e) => { startupError = e; });
 for (const stream of [child.stdout, child.stderr]) stream.on('data', (buf) => { output += buf.toString(); });
 
 async function eventually(check, label) {
-  const until = Date.now() + 40_000;
+  const until = Date.now() + waitMs;
   while (Date.now() < until) {
     if (startupError) throw startupError;
     if (child.exitCode !== null) throw new Error('Electron exited with code ' + child.exitCode);
@@ -68,11 +71,14 @@ try {
   });
   const evaluate = async (expression) => {
     const id = ++seq;
+    const started = Date.now();
+    // Never log arguments, which may contain paths.
+    const step = expression.split('(', 1)[0];
     const message = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(new Error('DevTools evaluation timed out'));
-      }, 12_000);
+        reject(new Error('DevTools timed out after ' + evaluationMs + ' ms on ' + step));
+      }, evaluationMs);
       pending.set(id, (response) => {
         clearTimeout(timer);
         pending.delete(id);
@@ -82,6 +88,8 @@ try {
         id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true },
       }));
     });
+    const elapsed = Date.now() - started;
+    if (elapsed >= 1000) console.log('Desktop smoke ' + step + ' took ' + elapsed + ' ms');
     if (message.error || message.result?.exceptionDetails) {
       throw new Error(JSON.stringify(message.error ?? message.result.exceptionDetails));
     }
