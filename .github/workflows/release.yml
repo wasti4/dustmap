@@ -1,6 +1,6 @@
 name: Release
 
-# Mac Lite is an ad-hoc preview and stays in CI artifacts only.
+# Mac Lite previews are built separately in CI.
 on:
   push:
     tags: ['v*']
@@ -74,6 +74,8 @@ jobs:
         run: |
           if [[ -z "$CSC_LINK" && -z "$APPLE_ID" && -z "$APPLE_APP_SPECIFIC_PASSWORD" && -z "$APPLE_TEAM_ID" ]]; then
             echo "::warning::The draft macOS installer is ad-hoc signed. Configure Developer ID and notarization before public distribution."
+            # electron-builder resolves an empty CSC_LINK to the working directory.
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
             npm run dist -- --publish never -c.mac.identity=-
           elif [[ -n "$CSC_LINK" && -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
             npm run dist -- --publish never -c.forceCodeSigning=true -c.mac.notarize=true -c.dmg.sign=true

@@ -1,12 +1,12 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-12)
 
 ### Desktop apps
 
 - Add Windows Lite using WebView2 with window controls in the app header. Keep both Electron packages.
 - Bring the macOS preview to the shared codebase with a native directory reader, APFS hard-link accounting and Electron builds for Apple Silicon and Intel.
-- Add a WKWebView preview for Mac. CI builds it separately from public release packages.
+- Add a WKWebView preview for Mac. Separate ZIPs are available for Apple Silicon and Intel.
 
 ### Cleanup
 

@@ -52,14 +52,16 @@ Medians of six paired runs on one Windows 11 computer. These timings cover in-me
 
 ## Download
 
-[Published releases](https://github.com/wasti4/dustmap/releases) · [Builds from CI](https://github.com/wasti4/dustmap/actions/workflows/ci.yml)
+[Dustmap 0.2.0](https://github.com/wasti4/dustmap/releases/tag/v0.2.0) · [SHA-256 checksums](https://github.com/wasti4/dustmap/releases/download/v0.2.0/SHA256SUMS.txt) · [All releases](https://github.com/wasti4/dustmap/releases)
 
 | Platform | Lite | Electron |
 | --- | --- | --- |
-| Windows 10 or 11, x64 | `Dustmap-Lite-x64.zip` · .NET Framework 4.8 and [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) | Installer or portable EXE with bundled Chromium |
-| macOS 13+, Apple Silicon or Intel | WKWebView preview · CI artifact for each architecture | DMG for arm64 or x64 |
+| Windows 10 or 11, x64 | [Lite ZIP](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-Lite-x64.zip) | [Installer](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-Setup-0.2.0.exe) · [Portable](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-0.2.0-portable.exe) |
+| macOS 13+ preview | [Apple Silicon](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-Lite-mac-arm64.zip) · [Intel](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-Lite-mac-x64.zip) | [Apple Silicon](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-0.2.0-mac-arm64.dmg) · [Intel](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-0.2.0-mac-x64.dmg) |
 
-The 0.2.0 packages are under review. Extract the entire Windows Lite archive and keep the DLLs next to `Dustmap-Lite.exe`. Its download size excludes the shared runtime. The Windows builds are unsigned. Mac Lite uses an ad-hoc signature for local testing and is excluded from public release drafts.
+**Windows.** Extract the entire Lite ZIP and keep the DLLs next to `Dustmap-Lite.exe`. Lite requires .NET Framework 4.8 and [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/). The download size excludes the shared runtime. The Windows builds are unsigned.
+
+**Mac.** Lite uses WKWebView. The ZIPs and DMGs are ad-hoc signed previews without Apple notarization. macOS may block them from opening.
 
 ### Exploring a drive
 

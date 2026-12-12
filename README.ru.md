@@ -52,14 +52,16 @@ Dustmap Lite использует браузерный движок, котор�
 
 ## Скачать
 
-[Опубликованные версии](https://github.com/wasti4/dustmap/releases) · [Тестовые сборки](https://github.com/wasti4/dustmap/actions/workflows/ci.yml)
+[Dustmap 0.2.0](https://github.com/wasti4/dustmap/releases/tag/v0.2.0) · [Контрольные суммы SHA-256](https://github.com/wasti4/dustmap/releases/download/v0.2.0/SHA256SUMS.txt) · [Все версии](https://github.com/wasti4/dustmap/releases)
 
 | Система | Lite | Electron |
 | --- | --- | --- |
-| Windows 10 или 11, x64 | `Dustmap-Lite-x64.zip` · .NET Framework 4.8 и [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) | Установщик или Portable со встроенным Chromium |
-| macOS 13 и новее, Apple Silicon или Intel | Предварительная версия на WKWebView для каждой архитектуры | Образ DMG для arm64 или x64 |
+| Windows 10 или 11, x64 | [Lite ZIP](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-Lite-x64.zip) | [Установщик](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-Setup-0.2.0.exe) · [Portable](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-0.2.0-portable.exe) |
+| macOS 13 и новее, предварительная версия | [Apple Silicon](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-Lite-mac-arm64.zip) · [Intel](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-Lite-mac-x64.zip) | [Apple Silicon](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-0.2.0-mac-arm64.dmg) · [Intel](https://github.com/wasti4/dustmap/releases/download/v0.2.0/Dustmap-0.2.0-mac-x64.dmg) |
 
-Версия 0.2.0 проходит проверку. Для запуска Lite под Windows распакуйте архив целиком и оставьте DLL рядом с `Dustmap-Lite.exe`. Размер архива не включает системный WebView2. Сборки Windows пока без цифровой подписи. Для проверки Mac Lite предусмотрена локальная подпись ad hoc. Архив Mac Lite появится в результатах CI после успешной проверки на Mac.
+**Windows.** Распакуйте архив Lite целиком и оставьте DLL рядом с `Dustmap-Lite.exe`. Для запуска нужны .NET Framework 4.8 и [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/). Размер архива не включает системный WebView2. Сборки Windows без цифровой подписи.
+
+**Mac.** Lite использует WKWebView. Архивы ZIP и образы DMG подписаны локально и не прошли нотарификацию Apple. macOS может заблокировать их запуск.
 
 ### Работа с диском
 

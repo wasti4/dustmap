@@ -49,7 +49,7 @@ CI checks Windows x64 and both Mac architectures. On Apple Silicon it also scans
 
 ## Release builds
 
-Version tags create a draft with the Windows installer, portable executable, Windows Lite ZIP and two Mac Electron disk images. The workflow extracts and tests each Windows application payload and verifies the ZIP. Mac Lite stays in CI for preview testing.
+Version tags create a draft with the Windows installer, portable executable, Windows Lite ZIP and two Mac Electron disk images. The workflow extracts and tests each Windows application payload and verifies the ZIP. For 0.2.0, the release also includes the two Mac Lite preview ZIPs from CI runs with the same Git tree as the tag.
 
 For macOS distribution, configure the repository secrets `MAC_CSC_LINK` (base64-encoded Developer ID Application certificate export), `MAC_CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID`. The tag workflow signs and notarizes the disk images when credentials are configured. Without credentials, it creates ad-hoc-signed test builds. Check signing and notarization before publishing a draft.
 
