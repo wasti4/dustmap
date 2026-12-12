@@ -17,7 +17,7 @@ private final class MainWindow: NSWindow {
 @main
 @MainActor
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
-    private let page = Bundle.main.resourceURL!.appendingPathComponent("web/index.html")
+    private let page = Bundle.main.resourceURL!.appendingPathComponent("web/index.html").absoluteURL
     private let files = FileOperations(helper: Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("mac-walker"))
     private let scanner = Scanner()
     private let queue = DispatchQueue(label: "io.github.dustmap.lite.files", qos: .userInitiated)
@@ -53,7 +53,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
 
         let config = WKWebViewConfiguration()
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "dustmap")
-        if smoke { config.websiteDataStore = .nonPersistent() }
+        if smoke {
+            config.websiteDataStore = .nonPersistent()
+            // Report only lifecycle stages and error categories. Never collect page content or paths.
+            config.userContentController.addUserScript(WKUserScript(source: """
+                window.probe = { stage: 'document' };
+                addEventListener('securitypolicyviolation', e => probe.blocked = e.effectiveDirective);
+                addEventListener('error', e => probe.error = e.error?.name || e.target?.tagName || 'script', true);
+                addEventListener('unhandledrejection', e => probe.rejection = e.reason?.name || 'bridge');
+                addEventListener('DOMContentLoaded', () => {
+                  probe.stage = 'loaded';
+                  window.storage?.onEngineEvent(e => probe.stage = e.type);
+                });
+                """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
         let area = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 800)
         let rect = NSRect(x: 0, y: 0, width: min(1400, area.width - 32), height: min(900, area.height - 48))
         window = MainWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -79,10 +92,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         guard remaining > 0 else { exit(1) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             self.view.evaluateJavaScript("""
-                !!document.querySelector('.titlebar.mac #global-search:enabled') &&
-                !document.querySelector('.turbo') && document.body.innerText.includes('fixture.bin')
-                """) { result, _ in
-                if result as? Bool == true { print("WKWebView scan passed"); exit(0) }
+                (() => {
+                  const mac = !!document.querySelector('.titlebar.mac');
+                  const enabled = !!document.querySelector('#global-search:enabled');
+                  const turbo = !!document.querySelector('.turbo');
+                  const listed = document.body?.innerText.includes('fixture.bin') ?? false;
+                  if (mac && enabled && !turbo && listed) return 'passed';
+                  return JSON.stringify({ ...window.probe, ready: document.readyState,
+                    bridge: !!window.storage, mac, enabled, turbo, listed });
+                })()
+                """) { result, error in
+                if result as? String == "passed" { print("WKWebView scan passed"); exit(0) }
+                if remaining == 1 {
+                    print("WKWebView startup failed:", result as? String ?? "no result", (error as NSError?)?.code ?? 0)
+                }
                 self.checkSmoke(remaining - 1)
             }
         }
@@ -99,7 +122,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-        decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == page ? .allow : .cancel)
+        let allowed = action.targetFrame?.isMainFrame == true && isAppPage(action.request.url)
+        if smoke && !allowed { print("WKWebView blocked navigation") }
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
+    // WebKit and Bundle can represent the same absolute file URL with different bases.
+    private func isAppPage(_ location: URL?) -> Bool {
+        guard let url = location?.absoluteURL, url.isFileURL, url.query == nil, url.fragment == nil,
+              (url.host ?? "").isEmpty || url.host == "localhost" else { return false }
+        return url.standardizedFileURL.path.utf8.elementsEqual(page.standardizedFileURL.path.utf8)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -112,11 +144,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler reply: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
-        guard message.webView === view, message.frameInfo.isMainFrame, view.url == page,
+        guard message.webView === view, message.frameInfo.isMainFrame, isAppPage(view.url),
               let body = message.body as? [String: Any], let method = body["method"] as? String else {
+            if smoke { print("WKWebView rejected message") }
             reply(nil, "invalid-message")
             return
         }
+        if smoke && ["startup", "scan", "read", "cancel"].contains(method) { print("WKWebView request", method) }
         let path = body["path"] as? String ?? ""
         let scanId = body["scanId"] as? Int ?? 0
         switch method {
@@ -195,7 +229,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
                     }
                     DispatchQueue.main.async { reply(value, nil) }
                 } catch {
-                    DispatchQueue.main.async { reply(nil, "operation-failed") }
+                    DispatchQueue.main.async {
+                        if self.smoke { print("WKWebView native operation failed") }
+                        reply(nil, "operation-failed")
+                    }
                 }
             }
         }

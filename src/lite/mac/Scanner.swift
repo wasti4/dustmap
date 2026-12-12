@@ -1,7 +1,8 @@
 import Foundation
 
 // Reads are serialized. Cancellation can interrupt a blocked read from the main thread.
-final class Scanner {
+// The lock protects the stream reference shared with the cancellation handler.
+final class Scanner: @unchecked Sendable {
     private let lock = NSLock()
     private var active: (id: Int, process: Process, output: FileHandle)?
     private enum Failure: Error { case inactive, failed }

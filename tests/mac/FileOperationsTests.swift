@@ -1,11 +1,33 @@
 import Darwin
 import Foundation
 
-// Compile with FileOperations.swift and pass the compiled mac-walker as the only argument.
+// Compile with FileOperations.swift and Scanner.swift and pass mac-walker as the only argument.
 @main
 struct FileOperationsTests {
     static func check(_ condition: Bool, _ message: String) {
         if !condition { fatalError(message) }
+    }
+
+    static func checkScan(_ root: String, files: FileOperations) throws {
+        let scanner = Scanner()
+        let scope = try scanner.begin(1, path: root, files: files)
+        check(scope["root"] as? String == root, "Unexpected scan root")
+        var output = Data()
+        while true {
+            let block = try scanner.next(1)
+            if block.isEmpty { break }
+            guard let bytes = Data(base64Encoded: block) else { fatalError("Invalid scan block") }
+            output.append(bytes)
+        }
+        // Pipe reads may split a JSON line. The metadata fallback can report zero bulk entries.
+        let lines: [Data] = output.split(separator: 10)
+        let rows = try lines.map { try JSONSerialization.jsonObject(with: $0) as? [Any] }
+        guard rows.count == 2, let file = rows[0], (9...10).contains(file.count),
+              let end = rows[1], end.count == 2 else { fatalError("Expected one scanned file and a completion record") }
+        check(file[0] as? Int == 0 && file[1] as? Int == 0 && file[2] as? Int == 0, "Expected a regular file at the root")
+        check(file[3] as? String == "safe" && file[4] as? Int == 7, "Wrong scanned file or size")
+        check(end[0] as? String == "done" && (end[1] as? Int ?? -1) >= 0, "Invalid completion record")
+        print("macOS Lite native scan passed")
     }
 
     static func main() throws {
@@ -47,6 +69,7 @@ struct FileOperationsTests {
         check((scope["total"] as? Double ?? 0) > 0, "Expected volume size")
         check(JSONSerialization.isValidJSONObject(scope), "Scope must be bridge-safe")
         check(JSONSerialization.isValidJSONObject(drives), "Drives must be bridge-safe")
+        try checkScan(keep, files: ops)
 
         var counts: [Int] = []
         func run(_ paths: [String], _ mode: String, expecting success: [String]) throws {

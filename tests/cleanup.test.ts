@@ -1,10 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, mkdir, writeFile, readFile, symlink } from 'node:fs/promises';
+import { mkdtemp, realpath, readdir, mkdir, writeFile, readFile, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cleanupPaths } from '../src/main/cleanup';
 import { estimateRemaining, freedSpace } from '../src/renderer/lib/cleanup';
+
+// Windows runners may expose TEMP via an 8.3 alias. Give the simulated
+// profile its canonical root, leaving links created inside it intact.
+async function testDirectory() {
+  return realpath(await mkdtemp(join(tmpdir(), 'dustmap-test-')));
+}
 
 test('time estimate waits for measurable work and goes away after completion or a stall', () => {
   assert.equal(estimateRemaining(0, 100, 2000, 0), null);
@@ -25,7 +31,7 @@ test('never reports trash transfers, missing disk readings or unrelated growth a
 });
 
 test('cleanup counts files and folders in one selected tree and refuses an unrelated contents path', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dustmap-test-'));
+  const dir = await testDirectory();
   const child = join(dir, 'nested');
   await mkdir(child);
   await writeFile(join(child, 'a.txt'), 'a');
@@ -42,7 +48,7 @@ test('cleanup counts files and folders in one selected tree and refuses an unrel
 });
 
 test('cache cleanup preserves its root, reports progress, and does not follow directory links', { skip: process.platform !== 'win32' }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dustmap-test-'));
+  const dir = await testDirectory();
   const cache = join(dir, 'pip', 'Cache');
   const keep = join(dir, 'data');
   await mkdir(cache, { recursive: true });
@@ -78,7 +84,7 @@ test('trash reports protected and failed items as processed and continues after 
 });
 
 test('a junction replacing the cache root is refused and parallel branches report each entry once', { skip: process.platform !== 'win32' }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dustmap-test-'));
+  const dir = await testDirectory();
   const data = join(dir, 'existing');
   const cache = join(dir, 'npm-cache');
   const previous = process.env.LOCALAPPDATA;

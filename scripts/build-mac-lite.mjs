@@ -71,7 +71,7 @@ run('codesign', '--verify', '--strict', '--deep', app);
 
 if (test) {
   const suite = join(work, 'FileOperationsTests');
-  swift('tests/mac/FileOperationsTests.swift', '-o', suite);
+  swift('src/lite/mac/Scanner.swift', 'tests/mac/FileOperationsTests.swift', '-o', suite);
   run(suite, helper);
   const fixture = join(work, 'fixture');
   mkdirSync(fixture);
